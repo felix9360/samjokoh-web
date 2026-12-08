@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="ko">
+	<head>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
+		<title>삼족오 연대기</title>
+		<style>
+html, body, #canvas {
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+
+body {
+	color: white;
+	background-color: black;
+	overflow: hidden;
+	touch-action: none;
+}
+
+#canvas {
+	display: block;
+}
+
+#canvas:focus {
+	outline: none;
+}
+
+#status, #status-splash, #status-progress {
+	position: absolute;
+	left: 0;
+	right: 0;
+}
+
+#status, #status-splash {
+	top: 0;
+	bottom: 0;
+}
+
+#status {
+	background-color: #242424;
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	align-items: center;
+	visibility: hidden;
+}
+
+#status-splash {
+	max-height: 100%;
+	max-width: 100%;
+	margin: auto;
+}
+
+#status-splash.show-image--false {
+	display: none;
+}
+
+#status-splash.fullsize--true {
+	height: 100%;
+	width: 100%;
+	object-fit: contain;
+}
+
+#status-splash.use-filter--false {
+	image-rendering: pixelated;
+}
+
+#status-progress, #status-notice {
+	display: none;
+}
+
+#status-progress {
+	bottom: 10%;
+	width: 50%;
+	margin: 0 auto;
+}
+
+#status-notice {
+	background-color: #5b3943;
+	border-radius: 0.5rem;
+	border: 1px solid #9b3943;
+	color: #e0e0e0;
+	font-family: 'Noto Sans', 'Droid Sans', Arial, sans-serif;
+	line-height: 1.3;
+	margin: 0 2rem;
+	overflow: hidden;
+	padding: 1rem;
+	text-align: center;
+	z-index: 1;
+}
+		</style>
+		<script type="module">
+// ONE store web game bridge (AI-made games are sold on ONE store only as Web products).
+// The ONE store app opens this page in an iframe and talks to it only through the H5 SDK.
+// store.gd (backend "onestore_web") reaches this object through JavaScriptBridge as window.SamjokohStore.
+//   listen(cb)   cb(kind, data) receives: "ready" ("1" when purchases work here, else "0"), "price" (text),
+//                "owned" (full game verified), "failed" (reason), "restored" ("1"/"0"), "pause", "resume"
+//   purchase()   buys full_game; the purchase server verifies and acknowledges it before "owned"
+//   recover()    asks the purchase server for orders ONE store reported for this player (restore button, start)
+// Payments are confirmed by the purchase server (web/functions/api/onestore-iap.js): a purchase result alone is not
+// a grant, and an order that is never acknowledged is refunded by ONE store after three days.
+// IAP_API is filled in by tools/build_web.py.
+import { createSDK } from 'https://h5sdk.onestore.net/lib/v1.2.0/onestore-h5-sdk.min.js';
+
+const PRODUCT = { id: 'full_game', name: '삼족오 연대기 정식판' };
+const IAP_API = 'https://samjokoh-iap.pages.dev/api/onestore-iap';
+const PENDING_KEY = 'samjokohPending', OWNED_KEY = 'samjokohOwned', DEVICE_KEY = 'samjokohDevice';
+const PLAYER_RE = /^[A-Za-z0-9_.:-]{1,120}$/;
+
+const sdk = createSDK();
+let listener = null;
+const queue = [];
+function emit(kind, data) {
+	if (listener) { try { listener(kind, data == null ? '' : String(data)); } catch (e) { console.warn(e); } }
+	else queue.push([kind, data]);
+}
+
+let ready = false, playerId = '';
+const iapOk = () => { try { return ready && sdk.iap.isSupported('purchase'); } catch (_) { return false; } };
+function deviceId() {
+	let id = '';
+	try { id = localStorage.getItem(DEVICE_KEY) || ''; } catch (_) {}
+	if (!PLAYER_RE.test(id)) {
+		id = 'd-' + (crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2)).replace(/[^A-Za-z0-9-]/g, '').slice(0, 40);
+		try { localStorage.setItem(DEVICE_KEY, id); } catch (_) {}
+	}
+	return id;
+}
+const players = () => [...new Set([playerId, deviceId()].filter(Boolean))];
+const readPending = () => { try { const a = JSON.parse(localStorage.getItem(PENDING_KEY) || '[]'); return Array.isArray(a) ? a : []; } catch (_) { return []; } };
+const writePending = (a) => { try { localStorage.setItem(PENDING_KEY, JSON.stringify(a)); } catch (_) {} };
+
+async function post(body) {
+	const r = await fetch(IAP_API, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+	return { r, j: await r.json().catch(() => ({})) };
+}
+function grant() {
+	try { localStorage.setItem(OWNED_KEY, '1'); } catch (_) {}
+	emit('owned');
+}
+// Verifies (and acknowledges) one purchase token on the server. final: no point retrying it later.
+async function confirm(token) {
+	try {
+		const { r, j } = await post({ productId: PRODUCT.id, purchaseToken: token });
+		return { ok: r.ok && j.ok === true, final: r.ok || r.status === 400 || r.status === 404 };
+	} catch (_) { return { ok: false, final: false }; }
+}
+// Settles purchase results that reached the game but were not confirmed yet (app closed or offline right after paying).
+async function settle() {
+	let got = false;
+	for (const token of readPending()) {
+		const c = await confirm(token);
+		if (!c.final) continue;
+		writePending(readPending().filter((t) => t !== token));
+		if (c.ok) got = true;
+	}
+	return got;
+}
+// Orders ONE store reported to the server (PNS) for this player. true when the full game was found, null if unreachable.
+async function claim() {
+	try {
+		const { r, j } = await post({ action: 'claim', players: players() });
+		if (!r.ok || !j.ok) return null;
+		return (j.items || []).some((it) => it.productId === PRODUCT.id);
+	} catch (_) { return null; }
+}
+let recovering = null;
+function recover() {
+	if (recovering) return recovering;
+	recovering = (async () => {
+		await sdkReady;
+		let found = await settle();
+		if (!found) found = (await claim()) === true;
+		if (found) grant();
+		emit('restored', found ? '1' : '0');
+		return found;
+	})().finally(() => { recovering = null; });
+	return recovering;
+}
+let buying = false;
+async function purchase() {
+	await sdkReady;
+	if (buying) return;
+	if (!iapOk()) { emit('failed', 'platform_not_supported'); return; }
+	buying = true;
+	try {
+		let res;
+		try {
+			res = await sdk.iap.purchase({ productId: PRODUCT.id, productName: PRODUCT.name, developerPayload: playerId || deviceId() });
+		} catch (e) {
+			const reason = (e && e.reason) || 'service_unavailable';
+			// Bought before (another phone, a reinstall): ONE store still owns it for this account.
+			if (reason === 'already_owned') { grant(); return; }
+			emit('failed', reason);
+			return;
+		}
+		writePending([...readPending().filter((t) => t !== res.purchaseToken), res.purchaseToken]);
+		const c = await confirm(res.purchaseToken);
+		if (c.final) writePending(readPending().filter((t) => t !== res.purchaseToken));
+		if (c.ok) grant();
+		else emit('failed', c.final ? 'payment_failed' : 'verify_pending');
+	} finally {
+		buying = false;
+	}
+}
+async function loadPrice() {
+	try {
+		if (!sdk.iap.isSupported('getProductDetails')) return;
+		const list = await sdk.iap.getProductDetailsAsync([PRODUCT.id]);
+		const p = (list || []).find((x) => x.productId === PRODUCT.id);
+		if (!p) return;
+		const won = p.priceAmountMicros ? Math.round(p.priceAmountMicros / 1e6) : Number(String(p.price).replace(/[^0-9]/g, ''));
+		if (won > 0) emit('price', '₩' + won.toLocaleString('ko-KR'));
+	} catch (_) {}
+}
+
+window.SamjokohStore = {
+	listen(cb) {
+		listener = cb;
+		while (queue.length) { const [k, d] = queue.shift(); emit(k, d); }
+	},
+	purchase() { purchase(); },
+	recover() { recover(); },
+	ownedCached() { try { return localStorage.getItem(OWNED_KEY) === '1'; } catch (_) { return false; } },
+};
+
+// Listeners go before initializeAsync (SDK rule).
+sdk.on('pause', () => emit('pause'));
+sdk.on('resume', () => emit('resume'));
+sdk.on('exit', () => {});  // saves are written as the game goes, nothing is pending here
+
+let sdkDone;
+const sdkReady = new Promise((r) => { sdkDone = r; setTimeout(r, 8000); });
+let engineStarted = false;
+window.samjokohLoading = (pct) => { if (ready) { try { sdk.setLoadingProgress(pct); } catch (_) {} } };
+window.samjokohStarted = () => { engineStarted = true; startGame(); };
+function startGame() {
+	if (!ready || !engineStarted) return;
+	try { sdk.setLoadingProgress(100); } catch (_) {}
+	sdk.startGameAsync().catch((e) => console.warn('startGameAsync', e && e.reason));
+}
+sdk.initializeAsync().then((info) => {
+	if (info && info.err) { console.warn('ONE store SDK:', info.err); sdkDone(); emit('ready', '0'); return; }
+	ready = true;
+	if (info && info.playerId) playerId = String(info.playerId).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 120);
+	sdkDone();
+	emit('ready', iapOk() ? '1' : '0');
+	loadPrice();
+	startGame();
+	// Purchases whose result never reached the game are settled at start.
+	if (iapOk() && (readPending().length || !window.SamjokohStore.ownedCached())) recover();
+}).catch((e) => { sdkDone(); emit('ready', '0'); console.warn('ONE store SDK unavailable', e && (e.reason || e.message)); });
+		</script>
+		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
+
+	</head>
+	<body>
+		<canvas id="canvas">
+			Your browser does not support the canvas tag.
+		</canvas>
+
+		<noscript>
+			Your browser does not support JavaScript.
+		</noscript>
+
+		<div id="status">
+			<img id="status-splash" class="show-image--true fullsize--true use-filter--true" src="index.png" alt="">
+			<progress id="status-progress"></progress>
+			<div id="status-notice"></div>
+		</div>
+
+		<script src="index.js"></script>
+		<script>
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":44312896,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_THREADS_ENABLED = false;
+const engine = new Engine(GODOT_CONFIG);
+
+(function () {
+	const statusOverlay = document.getElementById('status');
+	const statusProgress = document.getElementById('status-progress');
+	const statusNotice = document.getElementById('status-notice');
+
+	let initializing = true;
+	let statusMode = '';
+
+	function setStatusMode(mode) {
+		if (statusMode === mode || !initializing) {
+			return;
+		}
+		if (mode === 'hidden') {
+			statusOverlay.remove();
+			initializing = false;
+			return;
+		}
+		statusOverlay.style.visibility = 'visible';
+		statusProgress.style.display = mode === 'progress' ? 'block' : 'none';
+		statusNotice.style.display = mode === 'notice' ? 'block' : 'none';
+		statusMode = mode;
+	}
+
+	function setStatusNotice(text) {
+		while (statusNotice.lastChild) {
+			statusNotice.removeChild(statusNotice.lastChild);
+		}
+		const lines = text.split('\n');
+		lines.forEach((line) => {
+			statusNotice.appendChild(document.createTextNode(line));
+			statusNotice.appendChild(document.createElement('br'));
+		});
+	}
+
+	function displayFailureNotice(err) {
+		console.error(err);
+		if (err instanceof Error) {
+			setStatusNotice(err.message);
+		} else if (typeof err === 'string') {
+			setStatusNotice(err);
+		} else {
+			setStatusNotice('An unknown error occurred.');
+		}
+		setStatusMode('notice');
+		initializing = false;
+	}
+
+	const missing = Engine.getMissingFeatures({
+		threads: GODOT_THREADS_ENABLED,
+	});
+
+	if (missing.length !== 0) {
+		displayFailureNotice('이 기기에서는 게임을 실행할 수 없어요.\n' + missing.join('\n'));
+	} else {
+		setStatusMode('progress');
+		engine.startGame({
+			'onProgress': function (current, total) {
+				if (current > 0 && total > 0) {
+					statusProgress.value = current;
+					statusProgress.max = total;
+					// The ONE store app shows its own loading screen with this progress (kept under 100 until started).
+					if (window.samjokohLoading) window.samjokohLoading(Math.min(99, Math.floor(current * 100 / total)));
+				} else {
+					statusProgress.removeAttribute('value');
+					statusProgress.removeAttribute('max');
+				}
+			},
+		}).then(() => {
+			setStatusMode('hidden');
+			if (window.samjokohStarted) window.samjokohStarted();
+		}, displayFailureNotice);
+	}
+}());
+		</script>
+	</body>
+</html>
+
