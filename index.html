@@ -193,12 +193,52 @@ body {
 				held = !!on;
 				for (let i = 0; i < 2; i++) { if (held) els[i].pause(); else if (want[i]) start(i); }
 			},
+			held() { return held; },
 			state() { return els.map((e, i) => (want[i] ? (e.paused ? 'blocked' : 'play') : 'off')).join('/') + ' ' + cur; },
 		};
 	}());
 	for (const ev of ['touchstart', 'touchend', 'pointerdown', 'pointerup', 'mousedown', 'click', 'keydown']) {
 		window.addEventListener(ev, window.samjokohResumeAudio, { capture: true, passive: true });
 	}
+	// Sound effects used by sfx.gd on the web: sfx/<key>.wav decoded once into Web Audio buffers
+	// (the list comes from sfx/list.json, written by tools/build_web.py) and played by the browser.
+	window.SamjokohSfx = (function () {
+		let ctx = null;
+		const buffers = new Map();   // key -> AudioBuffer, or a Promise while loading, or null when missing
+		let plays = 0;
+		function context() { if (!ctx) ctx = new AudioContext(); return ctx; }
+		function load(key) {
+			if (buffers.has(key)) return buffers.get(key);
+			const p = fetch('sfx/' + key + '.wav')
+				.then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('missing'))))
+				.then((data) => context().decodeAudioData(data))
+				.then((buf) => { buffers.set(key, buf); return buf; })
+				.catch(() => { buffers.set(key, null); return null; });
+			buffers.set(key, p);
+			return p;
+		}
+		function start(buf, db, pitch) {
+			if (!buf || document.hidden || window.SamjokohMusic.held()) return;
+			const c = context();
+			if (c.state !== 'running') { c.resume().catch(() => {}); return; }   // an effect from before the first touch is dropped
+			const src = c.createBufferSource(), gain = c.createGain();
+			src.buffer = buf;
+			src.playbackRate.value = pitch || 1;
+			gain.gain.value = Math.pow(10, (db || 0) / 20);
+			src.connect(gain); gain.connect(c.destination);
+			src.start();
+			plays++;
+		}
+		fetch('sfx/list.json').then((r) => r.json()).then((keys) => keys.forEach(load)).catch(() => {});
+		return {
+			play(key, db, pitch) {
+				const b = load(String(key));
+				if (b && b.then) b.then((buf) => start(buf, db, pitch)); else start(b, db, pitch);
+			},
+			state() { return (ctx ? ctx.state : 'none') + ' plays=' + plays + ' loaded=' + [...buffers.values()].filter((b) => b && !b.then).length; },
+		};
+	}());
+
 	document.addEventListener('visibilitychange', () => { window.SamjokohMusic.hold(document.hidden); if (!document.hidden) window.samjokohResumeAudio(); });
 
 	// Diagnostics for phones (no devtools there): open the game with "debug" in the URL query to see
@@ -213,7 +253,7 @@ body {
 			document.body.appendChild(box);
 			setInterval(() => {
 				box.textContent = 'audio: ' + (contexts.map((c) => c.state + '@' + c.sampleRate).join(', ') || 'none')
-					+ ' | level=' + window.samjokohLevel() + ' | music=' + window.SamjokohMusic.state() + ' | hidden=' + document.hidden + '\n' + lines.join('\n');
+					+ ' | level=' + window.samjokohLevel() + ' | music=' + window.SamjokohMusic.state() + ' | sfx=' + window.SamjokohSfx.state() + ' | hidden=' + document.hidden + '\n' + lines.join('\n');
 			}, 500);
 		});
 		for (const ev of ['touchstart', 'pointerdown', 'click', 'keydown']) {
@@ -406,7 +446,7 @@ sdk.initializeAsync().then((info) => {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":44298960,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":44299296,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
