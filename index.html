@@ -111,6 +111,26 @@ body {
 		window.addEventListener(ev, window.samjokohResumeAudio, { capture: true, passive: true });
 	}
 	document.addEventListener('visibilitychange', () => { if (!document.hidden) window.samjokohResumeAudio(); });
+
+	// Diagnostics for phones (no devtools there): open the game with "debug" in the URL query to see
+	// the audio context states and the ONE store events in a small box at the bottom left.
+	window.samjokohLog = function () {};
+	if (location.search.indexOf('debug') >= 0) {
+		const lines = [];
+		window.samjokohLog = (s) => { lines.push(new Date().toTimeString().slice(0, 8) + ' ' + s); if (lines.length > 8) lines.shift(); };
+		window.addEventListener('DOMContentLoaded', () => {
+			const box = document.createElement('pre');
+			box.style.cssText = 'position:fixed;left:4px;bottom:4px;z-index:99;margin:0;padding:4px 6px;font:11px monospace;color:#0f0;background:rgba(0,0,0,.7);pointer-events:none;max-width:90vw;white-space:pre-wrap';
+			document.body.appendChild(box);
+			setInterval(() => {
+				box.textContent = 'audio: ' + (contexts.map((c) => c.state + '@' + c.sampleRate).join(', ') || 'none')
+					+ ' | hidden=' + document.hidden + '\n' + lines.join('\n');
+			}, 500);
+		});
+		for (const ev of ['touchstart', 'pointerdown', 'click', 'keydown']) {
+			window.addEventListener(ev, () => window.samjokohLog('input ' + ev), { capture: true, passive: true });
+		}
+	}
 }());
 		</script>
 		<script type="module">
@@ -249,8 +269,8 @@ window.SamjokohStore = {
 };
 
 // Listeners go before initializeAsync (SDK rule).
-sdk.on('pause', () => emit('pause'));
-sdk.on('resume', () => { if (window.samjokohResumeAudio) window.samjokohResumeAudio(); emit('resume'); });
+sdk.on('pause', (ev) => { window.samjokohLog('sdk pause ' + JSON.stringify(ev || {})); emit('pause'); });
+sdk.on('resume', (ev) => { window.samjokohLog('sdk resume ' + JSON.stringify(ev || {})); if (window.samjokohResumeAudio) window.samjokohResumeAudio(); emit('resume'); });
 sdk.on('exit', () => {});  // saves are written as the game goes, nothing is pending here
 
 let sdkDone;
@@ -266,6 +286,7 @@ function startGame() {
 sdk.initializeAsync().then((info) => {
 	if (info && info.err) { console.warn('ONE store SDK:', info.err); sdkDone(); emit('ready', '0'); return; }
 	ready = true;
+	window.samjokohLog('sdk ready ringerSilent=' + (info && info.ringerSilent));
 	if (info && info.playerId) playerId = String(info.playerId).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 120);
 	sdkDone();
 	emit('ready', iapOk() ? '1' : '0');
@@ -296,7 +317,7 @@ sdk.initializeAsync().then((info) => {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":44297856,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":44297904,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
