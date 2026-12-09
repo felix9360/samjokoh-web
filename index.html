@@ -104,13 +104,102 @@ body {
 		if (window.webkitAudioContext) window.webkitAudioContext = Wrapped;
 	}
 	window.samjokohAudioState = () => contexts.map((c) => c.state).join(',');
+	// Output meter: everything connected to a context's destination is also fed to an analyser,
+	// so tests (and the ?debug box) can tell whether sound is really coming out.
+	const meters = new Map();
+	const nativeConnect = AudioNode.prototype.connect;
+	AudioNode.prototype.connect = function (dest, ...rest) {
+		try {
+			if (dest instanceof AudioDestinationNode) {
+				let m = meters.get(dest.context);
+				if (!m) { m = dest.context.createAnalyser(); m.fftSize = 2048; meters.set(dest.context, m); }
+				nativeConnect.call(this, m);
+			}
+		} catch (_) {}
+		return nativeConnect.call(this, dest, ...rest);
+	};
+	window.samjokohLevel = function () {
+		let peak = 0;
+		for (const m of meters.values()) {
+			const buf = new Float32Array(m.fftSize);
+			m.getFloatTimeDomainData(buf);
+			for (const v of buf) peak = Math.max(peak, Math.abs(v));
+		}
+		return Math.round(peak * 1000) / 1000;
+	};
 	window.samjokohResumeAudio = function () {
 		for (const c of contexts) { if (c.state !== 'running' && c.state !== 'closed') c.resume().catch(() => {}); }
+		if (window.SamjokohMusic) window.SamjokohMusic.kick();
 	};
+
+	// Music player used by audio_manager.gd on the web: two <audio> elements that cross-fade, fed
+	// from bgm/<file>.ogg. The browser decodes and plays these on its own threads, so the music
+	// stays smooth while the game is busy. Same behaviour as the Godot players: fade in/out,
+	// and looping by cross-fading back to the start a little before the end.
+	window.SamjokohMusic = (function () {
+		const els = [new Audio(), new Audio()];
+		const fade = [0, 0], timers = [null, null], want = [false, false];
+		let active = 0, volume = 0.8, cur = '', looping = false, lead = 1.5, crossing = false, held = false;
+		for (const e of els) { e.preload = 'auto'; }
+		const apply = (i) => { els[i].volume = Math.max(0, Math.min(1, volume * fade[i])); };
+		function start(i) {
+			want[i] = true;
+			if (held) return;
+			const p = els[i].play();
+			if (p && p.catch) p.catch(() => {});   // blocked until a gesture: kick() retries
+		}
+		function halt(i) { want[i] = false; els[i].pause(); }
+		function ramp(i, to, sec, stopAfter) {
+			clearInterval(timers[i]);
+			const from = fade[i], t0 = performance.now(), dur = Math.max(sec, 0.01) * 1000;
+			timers[i] = setInterval(() => {
+				const k = Math.min(1, (performance.now() - t0) / dur);
+				fade[i] = from + (to - from) * k;
+				apply(i);
+				if (k >= 1) { clearInterval(timers[i]); if (stopAfter) halt(i); }
+			}, 40);
+		}
+		function play(file, fadeSec, restart, loop, leadSec) {
+			if (file === cur && want[active] && !restart) return;
+			const old = active;
+			active = 1 - active;
+			const nxt = els[active];
+			clearInterval(timers[active]);
+			nxt.src = 'bgm/' + file + '.ogg';
+			try { nxt.currentTime = 0; } catch (_) {}
+			fade[active] = 0; apply(active);
+			cur = file; looping = !!loop; lead = leadSec || 1.5;
+			start(active);
+			ramp(active, 1, fadeSec, false);
+			if (want[old]) ramp(old, 0, fadeSec, true);
+		}
+		function stop(fadeSec) {
+			cur = ''; looping = false;
+			for (let i = 0; i < 2; i++) if (want[i]) ramp(i, 0, fadeSec, true);
+		}
+		setInterval(() => {   // loop by cross-fading into a fresh start
+			const e = els[active];
+			if (!looping || cur === '' || !want[active] || held || !isFinite(e.duration) || e.duration <= 0) return;
+			const left = e.duration - e.currentTime;
+			if (left <= lead && !crossing) { crossing = true; play(cur, lead, true, true, lead); }
+			else if (left > lead + 0.5) crossing = false;
+		}, 150);
+		return {
+			play, stop,
+			setVolume(v) { volume = Number(v); apply(0); apply(1); },
+			position() { const e = els[active]; return want[active] ? e.currentTime : 0; },
+			kick() { if (!held) for (let i = 0; i < 2; i++) if (want[i] && els[i].paused) start(i); },
+			hold(on) {   // app in the background or a ONE store payment/ad screen is up
+				held = !!on;
+				for (let i = 0; i < 2; i++) { if (held) els[i].pause(); else if (want[i]) start(i); }
+			},
+			state() { return els.map((e, i) => (want[i] ? (e.paused ? 'blocked' : 'play') : 'off')).join('/') + ' ' + cur; },
+		};
+	}());
 	for (const ev of ['touchstart', 'touchend', 'pointerdown', 'pointerup', 'mousedown', 'click', 'keydown']) {
 		window.addEventListener(ev, window.samjokohResumeAudio, { capture: true, passive: true });
 	}
-	document.addEventListener('visibilitychange', () => { if (!document.hidden) window.samjokohResumeAudio(); });
+	document.addEventListener('visibilitychange', () => { window.SamjokohMusic.hold(document.hidden); if (!document.hidden) window.samjokohResumeAudio(); });
 
 	// Diagnostics for phones (no devtools there): open the game with "debug" in the URL query to see
 	// the audio context states and the ONE store events in a small box at the bottom left.
@@ -124,7 +213,7 @@ body {
 			document.body.appendChild(box);
 			setInterval(() => {
 				box.textContent = 'audio: ' + (contexts.map((c) => c.state + '@' + c.sampleRate).join(', ') || 'none')
-					+ ' | hidden=' + document.hidden + '\n' + lines.join('\n');
+					+ ' | level=' + window.samjokohLevel() + ' | music=' + window.SamjokohMusic.state() + ' | hidden=' + document.hidden + '\n' + lines.join('\n');
 			}, 500);
 		});
 		for (const ev of ['touchstart', 'pointerdown', 'click', 'keydown']) {
@@ -269,8 +358,8 @@ window.SamjokohStore = {
 };
 
 // Listeners go before initializeAsync (SDK rule).
-sdk.on('pause', (ev) => { window.samjokohLog('sdk pause ' + JSON.stringify(ev || {})); emit('pause'); });
-sdk.on('resume', (ev) => { window.samjokohLog('sdk resume ' + JSON.stringify(ev || {})); if (window.samjokohResumeAudio) window.samjokohResumeAudio(); emit('resume'); });
+sdk.on('pause', (ev) => { window.samjokohLog('sdk pause ' + JSON.stringify(ev || {})); window.SamjokohMusic.hold(true); emit('pause'); });
+sdk.on('resume', (ev) => { window.samjokohLog('sdk resume ' + JSON.stringify(ev || {})); window.SamjokohMusic.hold(false); if (window.samjokohResumeAudio) window.samjokohResumeAudio(); emit('resume'); });
 sdk.on('exit', () => {});  // saves are written as the game goes, nothing is pending here
 
 let sdkDone;
@@ -317,7 +406,7 @@ sdk.initializeAsync().then((info) => {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":44297952,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":44298960,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
