@@ -90,6 +90,29 @@ body {
 	z-index: 1;
 }
 		</style>
+		<script>
+// Mobile WebViews only start Web Audio after a user gesture, and Godot listens for that on mouse
+// events that a phone's touches do not always produce. Remember every AudioContext Godot makes and
+// resume them on any touch, tap or key (also called by the bridge on the ONE store "resume" event).
+(function () {
+	const contexts = [];
+	const Native = window.AudioContext || window.webkitAudioContext;
+	if (Native) {
+		const Wrapped = function (...args) { const c = new Native(...args); contexts.push(c); return c; };
+		Wrapped.prototype = Native.prototype;
+		window.AudioContext = Wrapped;
+		if (window.webkitAudioContext) window.webkitAudioContext = Wrapped;
+	}
+	window.samjokohAudioState = () => contexts.map((c) => c.state).join(',');
+	window.samjokohResumeAudio = function () {
+		for (const c of contexts) { if (c.state !== 'running' && c.state !== 'closed') c.resume().catch(() => {}); }
+	};
+	for (const ev of ['touchstart', 'touchend', 'pointerdown', 'pointerup', 'mousedown', 'click', 'keydown']) {
+		window.addEventListener(ev, window.samjokohResumeAudio, { capture: true, passive: true });
+	}
+	document.addEventListener('visibilitychange', () => { if (!document.hidden) window.samjokohResumeAudio(); });
+}());
+		</script>
 		<script type="module">
 // ONE store web game bridge (AI-made games are sold on ONE store only as Web products).
 // The ONE store app opens this page in an iframe and talks to it only through the H5 SDK.
@@ -227,7 +250,7 @@ window.SamjokohStore = {
 
 // Listeners go before initializeAsync (SDK rule).
 sdk.on('pause', () => emit('pause'));
-sdk.on('resume', () => emit('resume'));
+sdk.on('resume', () => { if (window.samjokohResumeAudio) window.samjokohResumeAudio(); emit('resume'); });
 sdk.on('exit', () => {});  // saves are written as the game goes, nothing is pending here
 
 let sdkDone;
@@ -273,7 +296,7 @@ sdk.initializeAsync().then((info) => {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":44297680,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":44297856,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
